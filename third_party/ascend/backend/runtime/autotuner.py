@@ -2240,16 +2240,38 @@ class AutoTilingTuner(Autotuner):
             self._user_config_diagnostics = None
 
     def _run_autotune(self, *args, **kwargs):
+        from .fast_tuning.context import current_request
+        request = current_request()
+        if request is not None:
+            from .fast_tuning.runtime import execute
+            kwargs = _remove_deprecated_npu_options(kwargs)
+            self._inject_grid_num_tiles(kwargs)
+            return execute(self, args, kwargs, request)
+        return self._run_autotune_native(*args, **kwargs)
+
+    @staticmethod
+    def _tuning_cache_namespace(launch_kwargs):
+        # LibEntry outside the tuner must not serve a fast winner to a later
+        # full request without ever entering the autotuner again.
+        from .fast_tuning.context import current_request, result_namespace
+        return result_namespace(current_request(), launch_kwargs)
+
+    def _run_autotune_native(self, *args, _reuse_prepared=None, **kwargs):
         kwargs = _remove_deprecated_npu_options(kwargs)
         self._inject_grid_num_tiles(kwargs)
-        key = self.generate_key_and_configs(*args, **kwargs)
+        if _reuse_prepared is None:
+            key = self.generate_key_and_configs(*args, **kwargs)
+        else:
+            self.nargs = dict(zip(self.arg_names, args))
+            key = _reuse_prepared["key"]
+        self._reuse_search_info = None
         cache_miss = key not in self.cache
         did_benchmark = False
         disk_cache_hit = False
         single_config_cache_pending = False
         if cache_miss:
             # prune configs
-            pruned_configs = self.prune_configs(kwargs)
+            pruned_configs = self.prune_configs(kwargs) if _reuse_prepared is None else _reuse_prepared["configs"]
             diagnostics = self._user_config_diagnostics
             if diagnostics is not None:
                 for config, _, _ in diagnostics.results:
@@ -2271,7 +2293,9 @@ class AutoTilingTuner(Autotuner):
                     self._record_user_timings(timings)
 
                 if self.cache_results:
-                    disk_cache_hit = self.check_disk_cache(key, pruned_configs, benchmark)
+                    cache_configs = (pruned_configs if _reuse_prepared is None else
+                                     _reuse_prepared.get("cache_configs", pruned_configs))
+                    disk_cache_hit = self.check_disk_cache(key, cache_configs, benchmark)
                     if disk_cache_hit and self._user_config_diagnostics is not None:
                         for config in pruned_configs:
                             self._record_user_config(config, "skipped_cache_hit")
@@ -2289,6 +2313,8 @@ class AutoTilingTuner(Autotuner):
                     self._record_user_config(user_config, "skipped_cache_hit")
 
         self.best_config = config
+        self._reuse_search_info = {"did_benchmark": did_benchmark, "disk_cache_hit": disk_cache_hit,
+                                  "attempted": len(pruned_configs) if cache_miss and did_benchmark else 0}
 
         if knobs.autotuning.print and did_benchmark:
             all_args = {**self.nargs, **kwargs}

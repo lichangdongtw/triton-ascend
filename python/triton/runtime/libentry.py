@@ -242,6 +242,22 @@ class LibEntry(triton.KernelInterface):
         # const args passed by position
         return tuple(spec_key + dns_key + const_args)
 
+    def _execution_cache_key(self, entry_key, launch_kwargs, cache=None):
+        if cache is not None and entry_key in cache:
+            # A completed full search also serves fast requests, including
+            # when an older fast winner is cached in this outer wrapper.
+            return entry_key
+        fn = self.fn
+        namespaces = []
+        while not isinstance(fn, triton.runtime.JITFunction):
+            provider = getattr(fn, "_tuning_cache_namespace", None)
+            if provider is not None:
+                namespace = provider(launch_kwargs)
+                if namespace is not None:
+                    namespaces.append(namespace)
+            fn = fn.fn
+        return entry_key if not namespaces else (entry_key, ("tuning_namespace", tuple(namespaces)))
+
     def run(self, *args, **kwargs):
         grid = kwargs["grid"]
 
@@ -295,6 +311,7 @@ class LibEntry(triton.KernelInterface):
         entry_key = self.key(spec_args, dns_args, const_args)
         device = torch_device_fn.current_device()
         cache = self.kernel_cache[device]
+        entry_key = self._execution_cache_key(entry_key, kwargs, cache)
         while entry_key not in cache:
             # NOTE: we serialize the first run of a jit function regardless of which device to run on
             # because Triton runtime is currently not threadsafe.
